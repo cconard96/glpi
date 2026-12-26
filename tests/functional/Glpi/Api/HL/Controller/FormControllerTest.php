@@ -36,21 +36,33 @@ namespace tests\units\Glpi\Api\HL\Controller;
 
 use Glpi\Form\AccessControl\ControlType\AllowList;
 use Glpi\Form\AccessControl\FormAccessControl;
+use Glpi\Form\Condition\LogicOperator;
+use Glpi\Form\Condition\Type;
+use Glpi\Form\Condition\ValueOperator;
+use Glpi\Form\Condition\VisibilityStrategy;
 use Glpi\Form\Form;
 use Glpi\Form\Question;
+use Glpi\Form\QuestionType\QuestionTypeItemDropdown;
 use Glpi\Form\QuestionType\QuestionTypeShortText;
 use Glpi\Form\Section;
 use Glpi\Http\Request;
+use Glpi\Tests\FormBuilder;
+use Glpi\Tests\FormTesterTrait;
 use Glpi\Tests\HLAPITestCase;
 use Group;
 use Group_User;
+use ITILCategory;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Profile_User;
 use Ramsey\Uuid\Rfc4122\UuidV4;
 use User;
 
+use function Safe\json_encode;
+
 class FormControllerTest extends HLAPITestCase
 {
+    use FormTesterTrait;
+
     public function testCRUDForm()
     {
         $this->api->autoTestCRUD('/Form');
@@ -644,6 +656,118 @@ GRAPHQL;
         $this->login('post-only', 'postonly');
         $this->assertSame([$form_id], $get_ids($query("id: {$form_id}")));
         $this->assertSame([], $get_ids($query("id: {$super_admin_form_id}")));
+    }
+
+    public function testGraphQLFormVisibility()
+    {
+        $this->login();
+
+        $builder = new FormBuilder();
+        $builder->addQuestion('Question 1', QuestionTypeShortText::class);
+        $builder->addQuestion('Question 2', QuestionTypeShortText::class);
+        $builder->setQuestionVisibility('Question 2', VisibilityStrategy::VISIBLE_IF, [
+            [
+                'logic_operator' => LogicOperator::AND,
+                'item_name'      => 'Question 1',
+                'item_type'      => Type::QUESTION,
+                'value_operator' => ValueOperator::EQUALS,
+                'value'          => 'show',
+            ],
+        ]);
+        $form = $this->createForm($builder);
+        $question_1 = $this->getQuestionId($form, 'Question 1');
+        $question_2 = $this->getQuestionId($form, 'Question 2');
+
+        foreach (['show' => true, 'hide' => false] as $answer => $expected) {
+            $graphql = <<<GRAPHQL
+                query {
+                    Form(id: {$form->getID()}) {
+                        visibility(answers: [{id: {$question_1}, value: "{$answer}"}]) {
+                            form_visibility
+                            questions_visibility { id is_visible }
+                        }
+                    }
+                }
+GRAPHQL;
+            $this->api->call(new Request('POST', '/graphql', [], $graphql), function ($call) use ($question_1, $question_2, $expected) {
+                $call->response
+                    ->isOK()
+                    ->jsonContent(function ($content) use ($question_1, $question_2, $expected) {
+                        $this->assertArrayNotHasKey('errors', $content);
+                        $visibility = $content['data']['Form'][0]['visibility'];
+                        $this->assertTrue($visibility['form_visibility']);
+                        $questions = array_column($visibility['questions_visibility'], 'is_visible', 'id');
+                        $this->assertTrue($questions[$question_1]);
+                        $this->assertSame($expected, $questions[$question_2]);
+                    });
+            });
+        }
+    }
+
+    public function testGraphQLFormVisibilityWithStructuredAnswers()
+    {
+        $this->login();
+
+        $category = $this->createItem(ITILCategory::class, [
+            'name'        => 'Visibility category',
+            'entities_id' => $this->getTestRootEntity(true),
+        ]);
+        $category_value = ['itemtype' => ITILCategory::class, 'items_id' => $category->getID()];
+
+        $builder = new FormBuilder();
+        $builder->addQuestion(
+            'Category',
+            QuestionTypeItemDropdown::class,
+            extra_data: json_encode(['itemtype' => ITILCategory::class])
+        );
+        $builder->addQuestion('Text', QuestionTypeShortText::class);
+        $builder->addQuestion('Shown for category', QuestionTypeShortText::class);
+        $builder->addQuestion('Shown for text', QuestionTypeShortText::class);
+        $builder->setQuestionVisibility('Shown for category', VisibilityStrategy::VISIBLE_IF, [
+            [
+                'logic_operator' => LogicOperator::AND,
+                'item_name'      => 'Category',
+                'item_type'      => Type::QUESTION,
+                'value_operator' => ValueOperator::EQUALS,
+                'value'          => $category_value,
+            ],
+        ]);
+        // A text answer which looks like JSON must not be decoded
+        $builder->setQuestionVisibility('Shown for text', VisibilityStrategy::VISIBLE_IF, [
+            [
+                'logic_operator' => LogicOperator::AND,
+                'item_name'      => 'Text',
+                'item_type'      => Type::QUESTION,
+                'value_operator' => ValueOperator::EQUALS,
+                'value'          => '[1]',
+            ],
+        ]);
+        $form = $this->createForm($builder);
+
+        // addslashes() to embed the value in a GraphQL string literal
+        $category_answer = addslashes(json_encode($category_value));
+        $graphql = <<<GRAPHQL
+            query {
+                Form(id: {$form->getID()}) {
+                    visibility(answers: [
+                        {id: {$this->getQuestionId($form, 'Category')}, value: "{$category_answer}"},
+                        {id: {$this->getQuestionId($form, 'Text')}, value: "[1]"}
+                    ]) {
+                        questions_visibility { id is_visible }
+                    }
+                }
+            }
+GRAPHQL;
+        $this->api->call(new Request('POST', '/graphql', [], $graphql), function ($call) use ($form) {
+            $call->response
+                ->isOK()
+                ->jsonContent(function ($content) use ($form) {
+                    $this->assertArrayNotHasKey('errors', $content);
+                    $questions = array_column($content['data']['Form'][0]['visibility']['questions_visibility'], 'is_visible', 'id');
+                    $this->assertTrue($questions[$this->getQuestionId($form, 'Shown for category')]);
+                    $this->assertTrue($questions[$this->getQuestionId($form, 'Shown for text')]);
+                });
+        });
     }
 
     public function testNoDirectGraphQLQueryOnChildSchemas()

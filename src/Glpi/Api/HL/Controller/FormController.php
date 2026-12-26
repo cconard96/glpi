@@ -38,6 +38,7 @@ use CommonDBTM;
 use Entity;
 use Glpi\Api\HL\APIException;
 use Glpi\Api\HL\Doc as Doc;
+use Glpi\Api\HL\GraphQL\Types;
 use Glpi\Api\HL\Middleware\ResultFormatterMiddleware;
 use Glpi\Api\HL\ResourceAccessor;
 use Glpi\Api\HL\Route;
@@ -50,22 +51,32 @@ use Glpi\Form\AccessControl\ControlType\AllowList;
 use Glpi\Form\AccessControl\ControlType\DirectAccess;
 use Glpi\Form\AccessControl\FormAccessControl;
 use Glpi\Form\Category;
+use Glpi\Form\Condition\Engine;
+use Glpi\Form\Condition\EngineInput;
 use Glpi\Form\Condition\ValidationStrategy;
 use Glpi\Form\Condition\VisibilityStrategy;
 use Glpi\Form\Form;
 use Glpi\Form\Question;
+use Glpi\Form\QuestionType\AbstractQuestionTypeActors;
+use Glpi\Form\QuestionType\QuestionTypeCheckbox;
+use Glpi\Form\QuestionType\QuestionTypeDropdown;
+use Glpi\Form\QuestionType\QuestionTypeItem;
 use Glpi\Form\QuestionType\QuestionTypesManager;
+use Glpi\Form\QuestionType\QuestionTypeUserDevice;
 use Glpi\Form\RenderLayout;
 use Glpi\Form\Section;
 use Glpi\Http\JSONResponse;
 use Glpi\Http\Request;
 use Glpi\Http\Response;
+use GraphQL\Executor\Executor;
 use GraphQL\Type\Definition\ResolveInfo;
+use GraphQL\Type\Definition\Type;
 use Group;
 use Session;
 use stdClass;
 use Throwable;
 
+use function Safe\json_decode;
 use function Safe\json_encode;
 
 #[Route(path: '/Form', priority: 1, tags: ['Forms'])]
@@ -229,6 +240,58 @@ EOT,
                         full_schema: 'FormSection',
                         graphql_only: true,
                     ),
+                    'visibility' => [
+                        'x-graphql-only' => true,
+                        'x-graphql-args' => [
+                            'answers' => [
+                                'type' => static fn() => Type::listOf(Types::load('IDValuePairInput', '')),
+                                'description' => 'Answers indexed by question ID. Values of questions expecting an object or multiple values (items, checkboxes, actors, etc) must be JSON encoded.',
+                            ],
+                        ],
+                        'type' => Doc\Schema::TYPE_OBJECT,
+                        'x-full-schema' => 'FormVisibility',
+                        'x-graphql-resolver' => [self::class, 'graphQLResolveFormVisibility'],
+                    ],
+                ],
+            ],
+            'FormVisibility' => [
+                'x-version-introduced' => '2.4.0',
+                'x-graphql-no-query' => true,
+                // Values are already computed, don't let the default resolvers try to load them from the database
+                'x-graphql-resolver' => [Executor::class, 'defaultFieldResolver'],
+                'type' => Doc\Schema::TYPE_OBJECT,
+                'properties' => [
+                    'form_visibility' => ['type' => Doc\Schema::TYPE_BOOLEAN],
+                    'sections_visibility' => [
+                        'type' => Doc\Schema::TYPE_ARRAY,
+                        'items' => [
+                            'type' => Doc\Schema::TYPE_OBJECT,
+                            'properties' => [
+                                'id' => ['type' => Doc\Schema::TYPE_INTEGER, 'format' => Doc\Schema::FORMAT_INTEGER_INT64],
+                                'is_visible' => ['type' => Doc\Schema::TYPE_BOOLEAN],
+                            ],
+                        ],
+                    ],
+                    'questions_visibility' => [
+                        'type' => Doc\Schema::TYPE_ARRAY,
+                        'items' => [
+                            'type' => Doc\Schema::TYPE_OBJECT,
+                            'properties' => [
+                                'id' => ['type' => Doc\Schema::TYPE_INTEGER, 'format' => Doc\Schema::FORMAT_INTEGER_INT64],
+                                'is_visible' => ['type' => Doc\Schema::TYPE_BOOLEAN],
+                            ],
+                        ],
+                    ],
+                    'comments_visibility' => [
+                        'type' => Doc\Schema::TYPE_ARRAY,
+                        'items' => [
+                            'type' => Doc\Schema::TYPE_OBJECT,
+                            'properties' => [
+                                'id' => ['type' => Doc\Schema::TYPE_INTEGER, 'format' => Doc\Schema::FORMAT_INTEGER_INT64],
+                                'is_visible' => ['type' => Doc\Schema::TYPE_BOOLEAN],
+                            ],
+                        ],
+                    ],
                 ],
             ],
             'FormCategory' => [
@@ -474,6 +537,79 @@ EOT,
         }
 
         return null;
+    }
+
+    /**
+     * Convert string answers to the format the condition engine expects for each question type.
+     * Only questions expecting structured values are decoded, so that a text answer which happens to be valid JSON is kept as is.
+     *
+     * @param array<int, ?string> $answers Answers indexed by question ID
+     * @return array<int, mixed>
+     */
+    private static function decodeVisibilityAnswers(Form $form, array $answers): array
+    {
+        if ($answers === []) {
+            return [];
+        }
+
+        $decode_array = static fn(string $value): ?array => json_validate($value) && is_array($decoded = json_decode($value, true))
+            ? $decoded
+            : null;
+        // For multiple values, a single value may be given without being wrapped in an array
+        $to_array = static fn(string $value): array => $decode_array($value) ?? ($value === '' ? [] : [$value]);
+
+        $decoded_answers = $answers;
+        foreach ($form->getQuestions() as $question_id => $question) {
+            $value = $answers[$question_id] ?? null;
+            if ($value === null) {
+                continue;
+            }
+            $type = $question->getQuestionType();
+            $decoded_answers[$question_id] = match (true) {
+                // Object with "itemtype" and "items_id"
+                $type instanceof QuestionTypeItem,
+                // Array of option keys. A comma separated list is also understood by the engine.
+                $type instanceof QuestionTypeCheckbox,
+                $type instanceof QuestionTypeDropdown && $type->isMultipleDropdown($question) => $decode_array($value) ?? $value,
+                // Array of actors like "users_id-2"
+                $type instanceof AbstractQuestionTypeActors => $to_array($value),
+                // Array of devices like "Computer_1" only if multiple devices are allowed
+                $type instanceof QuestionTypeUserDevice && $type->isMultipleDevices($question) => $to_array($value),
+                default => $value,
+            };
+        }
+
+        return $decoded_answers;
+    }
+
+    /**
+     * @param array<string, mixed> $source The form
+     * @param array<string, mixed> $args
+     * @return array<string, mixed>|null
+     */
+    public static function graphQLResolveFormVisibility(array $source, array $args): ?array
+    {
+        $form = Form::getById($source['id']);
+        if (!$form) {
+            return null;
+        }
+
+        $answers = self::decodeVisibilityAnswers($form, array_column($args['answers'] ?? [], 'value', 'id'));
+        $visibility = (new Engine($form, new EngineInput($answers)))->computeVisibility()->jsonSerialize();
+
+        $to_list = static fn(array $map): array => array_map(
+            static fn(int $id, bool $is_visible) => ['id' => $id, 'is_visible' => $is_visible],
+            array_keys($map),
+            array_values($map),
+        );
+
+        $t = '';
+        return [
+            'form_visibility'      => $visibility['form_visibility'],
+            'sections_visibility'  => $to_list($visibility['sections_visibility']),
+            'questions_visibility' => $to_list($visibility['questions_visibility']),
+            'comments_visibility'  => $to_list($visibility['comments_visibility']),
+        ];
     }
 
     /**
