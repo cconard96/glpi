@@ -36,6 +36,7 @@ namespace tests\units\Glpi\Api\HL\Controller;
 
 use Glpi\Form\AccessControl\ControlType\AllowList;
 use Glpi\Form\AccessControl\FormAccessControl;
+use Glpi\Form\AnswersSet;
 use Glpi\Form\Condition\LogicOperator;
 use Glpi\Form\Condition\Type;
 use Glpi\Form\Condition\ValueOperator;
@@ -43,6 +44,7 @@ use Glpi\Form\Condition\VisibilityStrategy;
 use Glpi\Form\Form;
 use Glpi\Form\Question;
 use Glpi\Form\QuestionType\QuestionTypeItemDropdown;
+use Glpi\Form\QuestionType\QuestionTypeItemDropdownExtraDataConfig;
 use Glpi\Form\QuestionType\QuestionTypeShortText;
 use Glpi\Form\Section;
 use Glpi\Http\Request;
@@ -55,6 +57,7 @@ use ITILCategory;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Profile_User;
 use Ramsey\Uuid\Rfc4122\UuidV4;
+use Ticket;
 use User;
 
 use function Safe\json_encode;
@@ -693,7 +696,7 @@ GRAPHQL;
                 $call->response
                     ->isOK()
                     ->jsonContent(function ($content) use ($question_1, $question_2, $expected) {
-                        $this->assertArrayNotHasKey('errors', $content);
+                        $this->assertArrayNotHasKey('errors', $content, json_encode($content['errors'] ?? []));
                         $visibility = $content['data']['Form'][0]['visibility'];
                         $this->assertTrue($visibility['form_visibility']);
                         $questions = array_column($visibility['questions_visibility'], 'is_visible', 'id');
@@ -718,7 +721,7 @@ GRAPHQL;
         $builder->addQuestion(
             'Category',
             QuestionTypeItemDropdown::class,
-            extra_data: json_encode(['itemtype' => ITILCategory::class])
+            extra_data: json_encode(new QuestionTypeItemDropdownExtraDataConfig(ITILCategory::class))
         );
         $builder->addQuestion('Text', QuestionTypeShortText::class);
         $builder->addQuestion('Shown for category', QuestionTypeShortText::class);
@@ -738,8 +741,9 @@ GRAPHQL;
                 'logic_operator' => LogicOperator::AND,
                 'item_name'      => 'Text',
                 'item_type'      => Type::QUESTION,
-                'value_operator' => ValueOperator::EQUALS,
-                'value'          => '[1]',
+                'value_operator' => ValueOperator::CONTAINS,
+                // Not valid JSON, so the condition value itself is kept as a string
+                'value'          => '[1',
             ],
         ]);
         $form = $this->createForm($builder);
@@ -762,11 +766,108 @@ GRAPHQL;
             $call->response
                 ->isOK()
                 ->jsonContent(function ($content) use ($form) {
-                    $this->assertArrayNotHasKey('errors', $content);
+                    $this->assertArrayNotHasKey('errors', $content, json_encode($content['errors'] ?? []));
                     $questions = array_column($content['data']['Form'][0]['visibility']['questions_visibility'], 'is_visible', 'id');
                     $this->assertTrue($questions[$this->getQuestionId($form, 'Shown for category')]);
                     $this->assertTrue($questions[$this->getQuestionId($form, 'Shown for text')]);
                 });
+        });
+    }
+
+    public function testFormVisibility()
+    {
+        $this->login();
+
+        $builder = new FormBuilder();
+        $builder->addQuestion('Question 1', QuestionTypeShortText::class, 'show');
+        $builder->addQuestion('Question 2', QuestionTypeShortText::class);
+        $builder->setQuestionVisibility('Question 2', VisibilityStrategy::VISIBLE_IF, [
+            [
+                'logic_operator' => LogicOperator::AND,
+                'item_name'      => 'Question 1',
+                'item_type'      => Type::QUESTION,
+                'value_operator' => ValueOperator::EQUALS,
+                'value'          => 'show',
+            ],
+        ]);
+        $form = $this->createForm($builder);
+        $question_1 = $this->getQuestionId($form, 'Question 1');
+        $question_2 = $this->getQuestionId($form, 'Question 2');
+
+        $assert_visible = function (array $body, bool $expected) use ($form, $question_2) {
+            $request = new Request('POST', "/Form/{$form->getID()}/Visibility", ['Content-Type' => 'application/json'], json_encode((object) $body));
+            $this->api->call($request, function ($call) use ($question_2, $expected) {
+                $call->response
+                    ->isOK()
+                    ->jsonContent(function ($content) use ($question_2, $expected) {
+                        $this->assertTrue($content['form_visibility']);
+                        $questions = array_column($content['questions_visibility'], 'is_visible', 'id');
+                        $this->assertSame($expected, $questions[$question_2]);
+                    });
+            });
+        };
+
+        // The initial state is based on the default values
+        $assert_visible([], true);
+        $assert_visible(['answers' => [['id' => $question_1, 'value' => 'hide']]], false);
+        $assert_visible(['answers' => [['id' => $question_1, 'value' => 'show']]], true);
+
+        $request = new Request('POST', "/Form/{$form->getID()}/Visibility", ['Content-Type' => 'application/json'], json_encode(['answers' => 'show']));
+        $this->api->call($request, function ($call) {
+            $call->response->status(fn($status) => $this->assertSame(400, $status));
+        });
+    }
+
+    public function testFormVisibilityNoRight()
+    {
+        $form_id = $this->createSuperAdminOnlyForm();
+
+        $this->login('post-only', 'postonly');
+        $this->api->call(new Request('POST', "/Form/{$form_id}/Visibility"), function ($call) {
+            $call->response->isNotFoundError();
+        });
+    }
+
+    public function testSubmitFormAnswers()
+    {
+        $this->login();
+
+        $builder = new FormBuilder();
+        $builder->addQuestion('Name', QuestionTypeShortText::class, is_mandatory: true);
+        $form = $this->createForm($builder);
+        $question_id = $this->getQuestionId($form, 'Name');
+
+        $request = fn(array $answers) => new Request('POST', "/Form/{$form->getID()}/Answers", ['Content-Type' => 'application/json'], json_encode(['answers' => $answers]));
+
+        // Mandatory question is not answered
+        $this->api->call($request([]), function ($call) {
+            $call->response->status(fn($status) => $this->assertSame(400, $status));
+        });
+        // Unknown question
+        $this->api->call($request([['id' => $question_id, 'value' => 'Test'], ['id' => 999999, 'value' => 'Test']]), function ($call) {
+            $call->response->status(fn($status) => $this->assertSame(400, $status));
+        });
+        $this->assertSame(0, countElementsInTable(AnswersSet::getTable(), ['forms_forms_id' => $form->getID()]));
+
+        $this->api->call($request([['id' => $question_id, 'value' => 'Test']]), function ($call) use ($form) {
+            $call->response->status(fn($status) => $this->assertSame(201, $status));
+            $call->response->jsonContent(function ($content) use ($form) {
+                $answers_set = new AnswersSet();
+                $this->assertTrue($answers_set->getFromDB($content['id']));
+                $this->assertSame($form->getID(), $answers_set->fields['forms_forms_id']);
+                $this->assertContains(Ticket::class, array_column($content['created_items'], 'itemtype'));
+            });
+        });
+    }
+
+    public function testSubmitFormAnswersNoRight()
+    {
+        $form_id = $this->createSuperAdminOnlyForm();
+
+        $this->login('post-only', 'postonly');
+        $request = new Request('POST', "/Form/{$form_id}/Answers", ['Content-Type' => 'application/json'], json_encode(['answers' => []]));
+        $this->api->call($request, function ($call) {
+            $call->response->isAccessDenied();
         });
     }
 

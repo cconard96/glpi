@@ -192,18 +192,19 @@ class Types
                     ...$field_config,
                 ];
             }
-            $properties = $property['properties'];
+            $type_name = "_{$prefix}_{$name}";
             $fields = [];
-            foreach ($properties as $prop_name => $prop_value) {
-                $fields[$prop_name] = static fn() => self::convertRESTPropertyToGraphQLType($prop_value, $prop_name, $prefix, $api_version);
+            foreach ($property['properties'] as $prop_name => $prop_value) {
+                // Prefix with the parent type name so that nested inline objects get unique names
+                $fields[$prop_name] = static fn() => self::convertRESTPropertyToGraphQLType($prop_value, $prop_name, "{$prefix}_{$name}", $api_version);
             }
-            return [
-                'type' => new ObjectType([
-                    'name' => "_{$prefix}_{$name}",
-                    'fields' => $fields,
-                ]),
-                ...$field_config,
-            ];
+            $graphql_type = new ObjectType([
+                'name' => $type_name,
+                'fields' => $fields,
+            ]);
+            // Register the type so the schema's type loader can find it by name, as it is not a known REST schema.
+            self::$types[$type_name] = $graphql_type;
+            return ['type' => $graphql_type, ...$field_config];
         }
         return null;
     }

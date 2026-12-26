@@ -50,16 +50,21 @@ use Glpi\DBAL\QueryFunction;
 use Glpi\Form\AccessControl\ControlType\AllowList;
 use Glpi\Form\AccessControl\ControlType\DirectAccess;
 use Glpi\Form\AccessControl\FormAccessControl;
+use Glpi\Form\AccessControl\FormAccessControlManager;
+use Glpi\Form\AccessControl\FormAccessParameters;
+use Glpi\Form\AnswersHandler\AnswersHandler;
 use Glpi\Form\Category;
 use Glpi\Form\Condition\Engine;
 use Glpi\Form\Condition\EngineInput;
 use Glpi\Form\Condition\ValidationStrategy;
 use Glpi\Form\Condition\VisibilityStrategy;
+use Glpi\Form\DelegationData;
 use Glpi\Form\Form;
 use Glpi\Form\Question;
 use Glpi\Form\QuestionType\AbstractQuestionTypeActors;
 use Glpi\Form\QuestionType\QuestionTypeCheckbox;
 use Glpi\Form\QuestionType\QuestionTypeDropdown;
+use Glpi\Form\QuestionType\QuestionTypeFile;
 use Glpi\Form\QuestionType\QuestionTypeItem;
 use Glpi\Form\QuestionType\QuestionTypesManager;
 use Glpi\Form\QuestionType\QuestionTypeUserDevice;
@@ -75,6 +80,7 @@ use Group;
 use Session;
 use stdClass;
 use Throwable;
+use Ticket;
 
 use function Safe\json_decode;
 use function Safe\json_encode;
@@ -257,6 +263,7 @@ EOT,
             'FormVisibility' => [
                 'x-version-introduced' => '2.4.0',
                 'x-graphql-no-query' => true,
+                'x-graphql-only' => true,
                 // Values are already computed, don't let the default resolvers try to load them from the database
                 'x-graphql-resolver' => [Executor::class, 'defaultFieldResolver'],
                 'type' => Doc\Schema::TYPE_OBJECT,
@@ -540,13 +547,13 @@ EOT,
     }
 
     /**
-     * Convert string answers to the format the condition engine expects for each question type.
+     * Convert string answers to the format expected by the condition engine and answers handler for each question type.
      * Only questions expecting structured values are decoded, so that a text answer which happens to be valid JSON is kept as is.
      *
-     * @param array<int, ?string> $answers Answers indexed by question ID
-     * @return array<int, mixed>
+     * @param array<mixed> $answers Answers indexed by question ID. Values which are not strings are kept as is.
+     * @return array<mixed>
      */
-    private static function decodeVisibilityAnswers(Form $form, array $answers): array
+    private static function decodeAnswers(Form $form, array $answers): array
     {
         if ($answers === []) {
             return [];
@@ -557,20 +564,22 @@ EOT,
             : null;
         // For multiple values, a single value may be given without being wrapped in an array
         $to_array = static fn(string $value): array => $decode_array($value) ?? ($value === '' ? [] : [$value]);
+        // Option keys may also be given as a comma separated list
+        $to_options = static fn(string $value): array => $decode_array($value) ?? ($value === '' ? [] : explode(',', $value));
 
         $decoded_answers = $answers;
         foreach ($form->getQuestions() as $question_id => $question) {
             $value = $answers[$question_id] ?? null;
-            if ($value === null) {
+            if (!is_string($value)) {
                 continue;
             }
             $type = $question->getQuestionType();
             $decoded_answers[$question_id] = match (true) {
                 // Object with "itemtype" and "items_id"
-                $type instanceof QuestionTypeItem,
-                // Array of option keys. A comma separated list is also understood by the engine.
+                $type instanceof QuestionTypeItem => $decode_array($value) ?? $value,
+                // Array of option keys
                 $type instanceof QuestionTypeCheckbox,
-                $type instanceof QuestionTypeDropdown && $type->isMultipleDropdown($question) => $decode_array($value) ?? $value,
+                $type instanceof QuestionTypeDropdown && $type->isMultipleDropdown($question) => $to_options($value),
                 // Array of actors like "users_id-2"
                 $type instanceof AbstractQuestionTypeActors => $to_array($value),
                 // Array of devices like "Computer_1" only if multiple devices are allowed
@@ -594,8 +603,19 @@ EOT,
             return null;
         }
 
-        $answers = self::decodeVisibilityAnswers($form, array_column($args['answers'] ?? [], 'value', 'id'));
-        $visibility = (new Engine($form, new EngineInput($answers)))->computeVisibility()->jsonSerialize();
+        return self::computeFormVisibility($form, $args['answers'] ?? null);
+    }
+
+    /**
+     * @param array<mixed>|null $answers List of current answers with "id" and "value" keys, or null to get the initial state based on the default values
+     * @return array<string, mixed> Data matching the FormVisibility schema
+     */
+    private static function computeFormVisibility(Form $form, ?array $answers): array
+    {
+        $input = $answers === null
+            ? EngineInput::fromForm($form)
+            : new EngineInput(self::decodeAnswers($form, array_column($answers, 'value', 'id')));
+        $visibility = (new Engine($form, $input))->computeVisibility()->jsonSerialize();
 
         $to_list = static fn(array $map): array => array_map(
             static fn(int $id, bool $is_visible) => ['id' => $id, 'is_visible' => $is_visible],
@@ -603,7 +623,6 @@ EOT,
             array_values($map),
         );
 
-        $t = '';
         return [
             'form_visibility'      => $visibility['form_visibility'],
             'sections_visibility'  => $to_list($visibility['sections_visibility']),
@@ -818,6 +837,220 @@ EOT,
             request_attrs: $request->getAttributes(),
             request_params: $request->getParameters()
         );
+    }
+
+    #[Route(path: '/{id}/Visibility', methods: ['POST'], requirements: ['id' => '\d+'])]
+    #[RouteVersion(introduced: '2.4.0')]
+    #[Doc\Route(
+        description: 'Evaluate the visibility of the form, its sections, questions and comments',
+        parameters: [
+            new Doc\Parameter(
+                name: 'answers',
+                schema: new Doc\Schema(
+                    type: Doc\Schema::TYPE_ARRAY,
+                    items: new Doc\Schema(
+                        type: Doc\Schema::TYPE_OBJECT,
+                        properties: [
+                            'id' => new Doc\Schema(type: Doc\Schema::TYPE_INTEGER, format: Doc\Schema::FORMAT_INTEGER_INT64),
+                            'value' => new Doc\Schema(type: Doc\Schema::TYPE_STRING),
+                        ]
+                    )
+                ),
+                description: 'Current answers indexed by question ID. Values of questions expecting an object or multiple values (items, checkboxes, actors, etc) must be JSON encoded. If not specified, the initial visibility based on the default values is returned.',
+                location: Doc\Parameter::LOCATION_BODY,
+            ),
+        ],
+        responses: [
+            new Doc\Response(new Doc\SchemaReference('FormVisibility')),
+        ]
+    )]
+    public function getFormVisibility(Request $request): Response
+    {
+        $form_id = (int) $request->getAttribute('id');
+        $form = new Form();
+        if (!$this->canReadForm($this->getAPIVersion($request), $form_id) || !$form->getFromDB($form_id)) {
+            return self::getNotFoundErrorResponse();
+        }
+
+        $answers = $request->getParameter('answers');
+        if ($answers !== null && !self::isAnswerList($answers)) {
+            return self::getInvalidParametersErrorResponse(['invalid' => [['name' => 'answers']]]);
+        }
+
+        return new JSONResponse(self::computeFormVisibility($form, $answers));
+    }
+
+    private static function isAnswerList(mixed $answers): bool
+    {
+        return is_array($answers) && array_all(
+            $answers,
+            static fn($answer) => is_array($answer) && is_numeric($answer['id'] ?? null) && array_key_exists('value', $answer)
+        );
+    }
+
+    // TODO Support anonymous submissions. This requires:
+    //  - Storing Altcha challenges outside of the PHP session (AltchaManager), as API clients don't keep one, while keeping them expiring and single use.
+    //  - Making the route public and verifying items can be created without a logged in user.
+    //  - Considering rate limiting.
+    #[Route(path: '/{id}/Answers', methods: ['POST'], requirements: ['id' => '\d+'])]
+    #[RouteVersion(introduced: '2.4.0')]
+    #[Doc\Route(
+        description: 'Submit answers to a form and create the items configured in its destinations. Files are not supported.',
+        parameters: [
+            new Doc\Parameter(
+                name: 'answers',
+                schema: new Doc\Schema(
+                    type: Doc\Schema::TYPE_ARRAY,
+                    items: new Doc\Schema(
+                        type: Doc\Schema::TYPE_OBJECT,
+                        properties: [
+                            'id' => new Doc\Schema(type: Doc\Schema::TYPE_INTEGER, format: Doc\Schema::FORMAT_INTEGER_INT64),
+                            'value' => new Doc\Schema(type: Doc\Schema::TYPE_STRING),
+                        ]
+                    )
+                ),
+                description: 'All answers indexed by question ID. Questions which are not specified are considered unanswered. Values of questions expecting an object or multiple values (items, checkboxes, actors, etc) must be JSON encoded.',
+                location: Doc\Parameter::LOCATION_BODY,
+                required: true,
+            ),
+            new Doc\Parameter(
+                name: 'delegation_users_id',
+                schema: new Doc\Schema(type: Doc\Schema::TYPE_INTEGER, format: Doc\Schema::FORMAT_INTEGER_INT64),
+                description: 'ID of the user on whose behalf the form is submitted',
+                location: Doc\Parameter::LOCATION_BODY,
+            ),
+            new Doc\Parameter(
+                name: 'delegation_use_notification',
+                schema: new Doc\Schema(type: Doc\Schema::TYPE_BOOLEAN),
+                location: Doc\Parameter::LOCATION_BODY,
+            ),
+            new Doc\Parameter(
+                name: 'delegation_alternative_email',
+                schema: new Doc\Schema(type: Doc\Schema::TYPE_STRING),
+                location: Doc\Parameter::LOCATION_BODY,
+            ),
+        ],
+        responses: [
+            new Doc\Response(
+                schema: new Doc\Schema(
+                    type: Doc\Schema::TYPE_OBJECT,
+                    properties: [
+                        'id' => new Doc\Schema(type: Doc\Schema::TYPE_INTEGER, format: Doc\Schema::FORMAT_INTEGER_INT64),
+                        'created_items' => new Doc\Schema(
+                            type: Doc\Schema::TYPE_ARRAY,
+                            items: new Doc\Schema(
+                                type: Doc\Schema::TYPE_OBJECT,
+                                properties: [
+                                    'itemtype' => new Doc\Schema(type: Doc\Schema::TYPE_STRING),
+                                    'id' => new Doc\Schema(type: Doc\Schema::TYPE_INTEGER, format: Doc\Schema::FORMAT_INTEGER_INT64),
+                                    'name' => new Doc\Schema(type: Doc\Schema::TYPE_STRING),
+                                ]
+                            )
+                        ),
+                    ]
+                ),
+                status_code: 201,
+            ),
+        ]
+    )]
+    public function submitFormAnswers(Request $request): Response
+    {
+        $users_id = Session::getLoginUserID();
+        if (!is_int($users_id)) {
+            return self::getAccessDeniedErrorResponse();
+        }
+
+        $form = new Form();
+        if (!$form->getFromDB((int) $request->getAttribute('id'))) {
+            return self::getNotFoundErrorResponse();
+        }
+
+        // Same access policies as the web form
+        if (Session::haveRight(Form::$rightname, READ)) {
+            $access_parameters = new FormAccessParameters(bypass_restriction: true);
+        } else {
+            parse_str($request->getUri()->getQuery(), $url_parameters);
+            $access_parameters = new FormAccessParameters(
+                session_info: Session::getCurrentSessionInfo(),
+                url_parameters: $url_parameters,
+            );
+        }
+        if (!FormAccessControlManager::getInstance()->canAnswerForm($form, $access_parameters)) {
+            return self::getAccessDeniedErrorResponse();
+        }
+
+        $answer_list = $request->getParameter('answers');
+        if (!self::isAnswerList($answer_list)) {
+            return self::getInvalidParametersErrorResponse(['invalid' => [['name' => 'answers']]]);
+        }
+        // TODO Decide if unspecified questions should use their default value. They are currently considered unanswered.
+        $answers = self::decodeAnswers($form, array_column($answer_list, 'value', 'id'));
+
+        // TODO Support file questions. QuestionTypeFile::prepareEndUserAnswer() expects files already uploaded to the
+        //  temporary directory and reads their prefix from $_POST. Either stage multipart uploads for this flow or refactor
+        //  the question type to receive the file details. The files must also be passed to saveAnswers() for the destinations.
+        $questions = $form->getQuestions();
+        foreach (array_keys($answers) as $question_id) {
+            if (!isset($questions[$question_id]) || $questions[$question_id]->getQuestionType() instanceof QuestionTypeFile) {
+                return self::getInvalidParametersErrorResponse(['invalid' => [[
+                    'name' => 'answers',
+                    'reason' => "Question $question_id is not part of the form or does not support submissions from the API",
+                ],
+                ],
+                ]);
+            }
+        }
+
+        $delegated_users_id = (int) $request->getParameter('delegation_users_id') ?: null;
+        if ($delegated_users_id !== null && $delegated_users_id !== $users_id && !Ticket::canDelegateeCreateTicket($delegated_users_id)) {
+            return self::getAccessDeniedErrorResponse();
+        }
+        $delegation = new DelegationData(
+            $delegated_users_id,
+            $delegated_users_id !== null
+                ? filter_var($request->getParameter('delegation_use_notification'), FILTER_VALIDATE_BOOLEAN)
+                : null,
+            $request->getParameter('delegation_alternative_email') ?: null
+        );
+
+        try {
+            $handler = AnswersHandler::getInstance();
+            $validation = $handler->validateAnswers($form, $answers);
+            if (!$validation->isValid()) {
+                return new JSONResponse(self::getErrorResponseBody(
+                    self::ERROR_INVALID_PARAMETER,
+                    'One or more answers are invalid',
+                    $validation->getErrors()
+                ), 400);
+            }
+
+            $answers_set = $handler->saveAnswers(
+                form: $form,
+                answers: $handler->removeUnusedAnswers($form, $answers),
+                users_id: $users_id,
+                delegation: $delegation
+            );
+        } catch (Throwable $e) {
+            global $PHPLOGGER;
+            $PHPLOGGER->error(
+                "Error submitting answers for form {$form->getID()}: {$e->getMessage()}",
+                ['exception' => $e]
+            );
+            return new JSONResponse(self::getErrorResponseBody(self::ERROR_GENERIC, (new APIException())->getUserMessage()), 500);
+        }
+
+        $created_items = [];
+        foreach ($answers_set->getCreatedItems() as $item) {
+            if ($item->canViewItem()) {
+                $created_items[] = [
+                    'itemtype' => $item::class,
+                    'id'       => $item->getID(),
+                    'name'     => $item->getName(),
+                ];
+            }
+        }
+
+        return new JSONResponse(['id' => $answers_set->getID(), 'created_items' => $created_items], 201);
     }
 
     #[Route(path: '/{form_id}/Section', methods: ['GET'], requirements: [
